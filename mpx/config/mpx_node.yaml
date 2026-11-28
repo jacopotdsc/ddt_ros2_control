@@ -54,21 +54,21 @@
       # std_msgs/Float64MultiArray, MPC -> WBC trajectory (layout in include/mpx/node_common.hpp)
       trajectory_topic: /mpx/trajectory
       # Bool, true while velocity/height commands are ignored (keyboard lock):
-      # MPX compiling, ramping to h_mpc after "mpc", or handing off to RL.
+      # MPX compiling, ramping to the activation height after "mpc", or handing off to RL.
       keys_locked_topic: /mpx/keys_locked
       handoff_topic: mpx/handoff         # String, RL mode MPX has handed control to
       # Believed state (com, com_vel, base_rpy, left/right_wheel) when behavior.publish_estimate.
       estimate_topic_prefix: /mpx/estimate
 
-    # On an "rl_N" or "transform_down" request MPX zeroes velocity, drives the COM to h_rl
-    # and releases control once it holds there (or after the timeout).
+    # COM height: always the last height command (radio CH6 via pose_command_topic, or
+    # com_height_topic), also on every "mpc" activation; none received yet = hold the measured one.
+    # On an "rl_N" or "transform_down" request MPX zeroes velocity at the current height target
+    # and releases control once it is at rest there (or after the timeout).
     # idle and joint_pd are the immediate safety commands: MPX goes to standby at once.
     mpc_rl_handoff:
-      h_mpc: 0.35                    # m, COM height MPX drives to on every "mpc" activation
-      h_rl: 0.28                    # m, COM height handed to RL or to the fold (= h_min of config_tita.py)
       rl_modes: ["rl_flat"]         # RL modes MPX hands off to: the RL state of the FSM
                                     # of rl_controller (others are ignored, like the FSM does)
       height_tol: 0.03              # m, |COM z - handoff height|
       vz_tol: 0.05                  # m/s, |COM vz|
       settle_time: 0.2              # s (sim time) within tolerance before releasing
-      timeout: 5.0                  # s (sim time), release/unlock anyway after this (also for h_mpc)
+      timeout: 5.0                  # s (sim time), release/unlock anyway after this (also for the activation height)

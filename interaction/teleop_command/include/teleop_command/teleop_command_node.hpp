@@ -72,7 +72,7 @@ typedef enum {
   FORWARD = 2,           // CH3, left stick vertical: vx (cmd_twist)
   YAW = 3,               // CH4, left stick horizontal: wz (cmd_twist)
   STAND_AND_CROUCH = 4,  // CH5: transform_up / transform_down
-  ADJUST_HEIGHT = 5,     // CH6: cmd_pose.z = height_targets[low / medium / high]
+  ADJUST_HEIGHT = 5,     // CH6: cmd_pose.z = height_targets[low / medium / high]; CROUCH -> low
   JUMP = 6,              // CH7: safety (idle)
   SPEED_REGULATION = 7,  // CH8: arm + controller selector (low none, medium / high mpc)
 } joy_axis_t;

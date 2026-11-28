@@ -114,7 +114,9 @@ void TeleopCmdNode::posestamped_cb()
     // z_ = clamp<double>(z_, params_.position_z_limits[0], params_.position_z_limits[1]);
     // } else
     // Height from ADJUST_HEIGHT (CH6): low / medium / high = height_targets[0 / 1 / 2].
+    // CROUCH: the lowest one, so MPX lowers the robot before handing off to transform_down.
     int height_index = static_cast<int>(std::clamp(1 - joy_msg_->axes[ADJUST_HEIGHT], 0.0f, 2.0f));
+    if (joy_msg_->axes[STAND_AND_CROUCH] == CROUCH) height_index = 0;
     // No roll / pitch from the right stick: it is the safety (fsm_goal_cb).
     double roll{0}, pitch{0}, yaw{0}, x{0}, y{0}, z{params_.height_targets[height_index]};
     // } else {      // 右switch高位

@@ -51,8 +51,9 @@ class Solver:
         # Frequencies come only from config_tita.py (mpc_frequency, whole_body_frequency): the C++
         # nodes read them back from period_ns / wbc_period_ns. The warm start shifts by
         # 1/(mpc_frequency*dt_mpc) nodes (possibly fractional: interpolated in the wrapper).
-        self._command = (0., 0., 0., height)
         self.model, self.config = model_from_description(description, config)
+        # Nominal command for the compilation; height None = config_tita.py com_z_to_track.
+        self._command = (0., 0., 0., float(self.config.com_z_to_track if height is None else height))
         self.data = mujoco.MjData(self.model)
         if mode_controlled:
             self.config.q0 = np.asarray(config.q0, dtype=float).copy()

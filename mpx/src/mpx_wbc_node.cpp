@@ -122,7 +122,7 @@ private:
       } drop_solver{solver_};
       solver_ = py::module_::import("mpx_cpp_solver")
                     .attr("Solver")(description, true,
-                                    num("mpc_rl_handoff.h_mpc"),
+                                    py::none(),  // nominal height: config_tita.py
                                     py::cpp_function([this](const std::string &s) {
                                       RCLCPP_INFO(get_logger(), "%s", s.c_str());
                                     }));  // frequencies: config_tita.py
