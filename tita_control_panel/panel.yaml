@@ -1,0 +1,210 @@
+# TITA control panel: credentials, buttons and their exact terminal commands.
+#
+# Each button:
+#   name     text of the button
+#   command  exact terminal command (run after the "setup" below; {host} and {user} are replaced with
+#            the values in the connection fields of the GUI)
+#   kind     once     = runs and ends by itself (no Stop)
+#            process  = stays on: Start / Stop (Stop = Ctrl+C, as in a terminal)
+#            terminal = opens a terminal window (interactive programs, e.g. radio_keyboard); Stop closes it
+#            embedded = terminal (xterm) drawn inside the panel (local.embedded_terminal); Stop closes it
+#   where    (optional) missing = on the robot via SSH if the GUI is connected, otherwise on this PC
+#            ssh   = always on the robot (button disabled when not connected)
+#            local = always on this PC
+#   sudo     (optional) true = the robot password is written once on the command's stdin (sudo -S)
+#   confirm  (optional) true = ask for confirmation before starting
+#   group    (optional) box the button is shown in
+#   inputs   (optional) text boxes next to the button: list of {key: <name>, default: <text>,
+#            hint: <text>, type: text | path | remote_path | flags | names, label: <text>};
+#            {<name>} in the command = its value; label = fixed text shown before the box.
+#            text: letters, digits, _ - . only.  path: also / ; relative or ~/ = from the home folder
+#            of the machine that runs the command, / = absolute.  remote_path: same, for the robot side
+#            of scp (user@host:<path>, relative = robot home).  flags: short options like -r -C -p
+#            names: names separated by spaces (e.g. packages), may be empty
+#   setup    (optional) false = do not run the robot/local setup before the command
+#   requires_connection (optional) true = only while the panel is connected over SSH; {host},
+#            {user} and the password are those of the active connection
+#   paste    (optional, embedded) true = the terminal opens a plain shell and the command is not run:
+#            a "Paste command" button next to the name types it in the prompt, Enter is up to you
+#   password (optional) true = the robot password of the field is given to sshpass -e (SSHPASS),
+#            never written in the command
+
+robot:
+  host: 192.168.42.1
+  user: robot
+  # No password here: it is typed in the GUI field (panel connection, scp buttons); the terminals
+  # (Setup, Radio, SSH terminal) open their own ssh session and ask for it themselves.
+  # Run before every command on the robot (via SSH)
+  setup: "source /opt/ros/humble/setup.bash && cd ~/ddt_ros2_ws && source install/setup.bash"
+
+# Login presets: one button each in the connection bar (between Disconnect and the status text).
+# A click fills user and host; type the password, then press Connect.
+logins:
+  - {name: "robot", host: 192.168.42.1, user: robot}
+  - {name: "localhost", host: localhost, user: ubuntu}
+
+telemetry:
+  window_s: 10        # plots: last seconds shown
+  rate_hz: 20         # telemetry output rate (node src_cpp/telemetry, package tita_panel_telemetry:
+                      # colcon build on the machine that runs it, the robot when connected)
+
+local:
+  # Run before every command on this PC. The two variables only make ROS / Python print each line at
+  # once (without them the output under the buttons arrives late, in blocks).
+  setup: "source /opt/ros/humble/setup.bash && cd ~/ddt_ros2_ws && source install/setup.bash && export RCUTILS_LOGGING_BUFFERED_STREAM=0 PYTHONUNBUFFERED=1"
+  # Terminal program for kind: terminal. {panel_dir} = folder of this file. Ending with -e: the
+  # command is passed as one quoted string (terminator -x would split it again); otherwise as
+  # separate arguments (e.g. "gnome-terminal --").
+  # terminator.conf: smaller font (Ubuntu Mono 11 instead of 13), same window size. -u: own process
+  # (no DBus), so the panel knows when the window is closed and Stop / Stop all can close it.
+  terminal: "terminator -g {panel_dir}/terminator.conf -u -e"
+  # Terminal drawn inside the panel (kind: embedded): xterm -into the panel (terminator cannot be
+  # embedded reliably); the panel adds -into, -geometry and -e. Font: keep EMBED_FONT_* of src_cpp/gui/src/common.hpp.
+  embedded_terminal: "xterm -fa 'Ubuntu Mono' -fs 11 -bg '#111214' -fg '#c8c8c8' -cr '#aaaaaa' -xrm 'XTerm*selectToClipboard: true'"
+
+buttons:
+  # --- robot preparation (robot suspended or seated) ---
+  # Direct mode + start.bash + Wi-Fi power save off (src/md_files/real_deployment.md): a terminal
+  # inside the panel with a plain robot shell; "Paste command" types this block in the prompt when you
+  # want, Enter runs it (sudo asks the password there). setup: false = no ROS source in that shell.
+  - name: "Setup (Direct mode, start.bash, power save)"
+    group: "Robot setup"
+    where: ssh
+    kind: embedded
+    paste: true
+    setup: false
+    command: |-
+      echo -e "\n----\n[State] tita-bringup service: $(systemctl is-active tita-bringup.service)" && echo "[State] wlan0 power_save: $(iw dev wlan0 get power_save)\n----\n" && systemctl is-active tita-bringup.service && sudo systemctl stop tita-bringup.service && cd ~/ddt_ros2_ws && chmod +x src/start.bash && ./src/start.bash && iw dev wlan0 get power_save && sudo iw dev wlan0 set power_save off && iw dev wlan0 get power_save && echo -e "\n----\n[State] tita-bringup service: $(systemctl is-active tita-bringup.service)" && echo "[State] wlan0 power_save: $(iw dev wlan0 get power_save)"
+
+  # Copy a folder of this PC to the robot (default: ~/ddt_ros2_ws/src into ~/ddt_ros2_ws of the robot):
+  # overwrites the robot's files with the same name, does not delete files that exist only there.
+  # Terminal inside the panel: scp asks the password there.
+  - name: "Copy src to robot"
+    group: "Robot setup"
+    where: local
+    kind: embedded
+    setup: false
+    requires_connection: true
+    confirm: true
+    inputs:
+      - {key: src, default: "ddt_ros2_ws/src", hint: "folder on the PC (from ~)", type: path}
+      - {key: dst, default: "ddt_ros2_ws/", hint: "folder on the robot (from ~)", type: remote_path}
+      - {key: flags, default: "-r", hint: "scp options", type: flags}
+    command: "scp {flags} {src} {user}@{host}:{dst}/"
+
+  # colcon build in ~/ddt_ros2_ws: empty box = every package, otherwise --packages-select <the names>.
+  # No where: on the robot when connected (after Copy src), otherwise on this PC.
+  - name: "colcon build"
+    group: "Robot setup"
+    kind: process
+    inputs:
+      - {key: packages, default: "", label: "--packages-select", hint: "empty = all packages", type: names}
+    command: "P=\"{packages}\"; if [ -z \"$P\" ]; then colcon build; else colcon build --packages-select $P; fi"
+
+  # --- robot ---
+  - name: "hw.launch"
+    group: "Robot"
+    where: ssh
+    kind: process
+    confirm: true
+    command: "source ~/ddt_ros2_ws/install/setup.bash && ros2 launch rl_controller hw.launch.py"
+
+  # Radio: a terminal inside the panel (over SSH) that runs teleop_command right away and shows its
+  # output; Stop closes it (the node gets Ctrl+C / hangup with the SSH session).
+  - name: "Radio (teleop_command)"
+    group: "Robot"
+    where: ssh
+    kind: embedded
+    command: "source ~/ddt_ros2_ws/install/setup.bash && ros2 launch teleop_command teleop_command.launch.py"
+
+  # MPX always with the state estimator (tita_state_estimator filter)
+  - name: "MPX launch"
+    group: "Robot"
+    where: ssh
+    kind: process
+    command: "source ~/ddt_ros2_ws/install/setup.bash && ros2 launch mpx mpx.launch.py base_state_source:=filter"
+
+  - name: "Rerun"
+    group: "Robot"
+    where: ssh
+    kind: process
+    command: "source ~/ddt_ros2_ws/install/setup.bash && ros2 launch tita_rerun_logger rerun_logger.launch.py use_sim_time:=false open_viewer:=false"
+
+  # --- simulation (this PC) ---
+  - name: "Gazebo"
+    group: "Simulation"
+    where: local
+    kind: process
+    command: "ros2 launch rl_controller sim_gazebo.launch.py"
+
+  # terminal inside the panel, like the robot Radio: radio_keyboard runs right away (keys: mouse over it)
+  - name: "Radio keyboard (sim)"
+    group: "Simulation"
+    where: local
+    kind: embedded
+    command: "ros2 run keyboard_controller radio_keyboard"
+
+  # MPX always with the state estimator (tita_state_estimator filter, started by sim_gazebo.launch.py)
+  - name: "MPX launch (sim)"
+    group: "Simulation"
+    where: local
+    kind: process
+    command: "ros2 launch mpx mpx.launch.py base_state_source:=filter"
+
+  - name: "Rerun (sim)"
+    group: "Simulation"
+    where: local
+    kind: process
+    command: "ros2 launch tita_rerun_logger rerun_logger.launch.py use_sim_time:=true open_viewer:=false"
+
+  # Bag of every topic (as in src/md_files/real_deployment.md): Stop = Ctrl+C, then the configuration
+  # files are copied into <bag>.info/
+  - name: "Bag"
+    group: "Other"
+    kind: process
+    inputs:
+      - {key: path, default: "bags/panel", hint: "path/name (from ~)", type: path}
+    command: |
+      B={path}; if [ -e "$B" ]; then echo "$B already exists: choose another name"; exit 1; fi
+      mkdir -p "$(dirname "$B")" && mkdir -p $B.info && {
+        date > $B.info/date.txt
+        ros2 node list > $B.info/nodes.txt 2>&1
+        ros2 topic list -t > $B.info/topics.txt 2>&1
+        git -C src log -1 --oneline > $B.info/git_src.txt; git -C src status --short >> $B.info/git_src.txt
+        git -C src diff > $B.info/git_src.diff
+        git -C src/mpx/mpx_tita log -1 --oneline > $B.info/git_mpx_tita.txt
+        git -C src/mpx/mpx_tita diff > $B.info/git_mpx_tita.diff
+        echo "recording $B"
+        ros2 bag record -o $B -a -x '(image|camera|point_cloud|pointcloud|_point|map_point|cloud_colored|depth)';
+        cp src/controller/rl_controller/config/tita/controllers.yaml \
+          src/controller/rl_controller/config/watchdog.yaml \
+          src/controller/rl_controller/config/tita/mpx.yaml src/mpx/config/mpx_node.yaml \
+          src/mpx/mpx_tita/mpx/config/config_tita.py $B.info/
+        echo "bag: $B (+ $B.info)"
+      }
+
+  # Copy a bag and its .info folder from the robot to this PC. Terminal inside the panel: scp asks the
+  # password there (twice: bag, then .info).
+  - name: "Copy bag robot → PC"
+    group: "Other"
+    where: local
+    kind: embedded
+    setup: false
+    inputs:
+      - {key: src, default: "bags/panel", hint: "bag on the robot (from ~)", type: remote_path}
+      - {key: dst, default: "ddt_ros2_ws/bags", hint: "folder on the PC (from ~)", type: path}
+      - {key: flags, default: "-r", hint: "scp options", type: flags}
+    command: "mkdir -p {dst} && scp {flags} {user}@{host}:{src} {dst}/ && scp {flags} {user}@{host}:{src}.info {dst}/"
+
+  # --- debug ---
+  - name: "Ping robot"
+    group: "Debug"
+    where: local
+    kind: process
+    command: "ping -i 0.5 {host} | grep --line-buffered -E 'time=|unreachable|timeout'"
+
+  - name: "SSH terminal"
+    group: "Debug"
+    where: ssh
+    kind: terminal
+    command: ""
