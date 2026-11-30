@@ -15,11 +15,14 @@
 #include <QJsonDocument>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QScrollArea>
+#include <QWindow>
 #include <QSplitter>
 #include <QVBoxLayout>
 
 #include "common.hpp"
+#include "hotspot.hpp"
 
 namespace panel
 {
@@ -94,7 +97,12 @@ Panel::Panel(const QString & config_path)
 // ---- widgets
 QLayout * Panel::topBar()
 {
+  // first line: title (left), Wi-Fi hotspot of the PC (right); second line: SSH connection
+  auto * bar = new QVBoxLayout();
+  auto * head = new QHBoxLayout();
   auto * row = new QHBoxLayout();
+  bar->addLayout(head);
+  bar->addLayout(row);
   auto * title = new QLabel("TITA control panel");
   title->setObjectName("title");
   user_edit = new QLineEdit(config_.robot_user);
@@ -115,8 +123,9 @@ QLayout * Panel::topBar()
   connection_label->setObjectName("command");
   // long status texts are cut at the window width (the window must fit small screens too)
   connection_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-  row->addWidget(title);
-  row->addSpacing(20);
+  head->addWidget(title);
+  head->addStretch(1);
+  head->addWidget(new Hotspot([this](const QString & what, const QString & text) { showError(what, text); }));
   row->addWidget(user_edit);
   row->addWidget(new QLabel("@"));
   row->addWidget(host_edit);
@@ -135,12 +144,13 @@ QLayout * Panel::topBar()
   row->addWidget(connection_label, 1);
 
   setConnectionText(nullptr);
-  return row;
+  return bar;
 }
 
 QWidget * Panel::buttonsSide()
 {
   auto * content = new QWidget();
+  buttons_content_ = content;
   auto * column = new QVBoxLayout(content);
   column->setContentsMargins(0, 0, 6, 0);
   std::map<QString, QGroupBox *> groups;
@@ -163,6 +173,7 @@ QWidget * Panel::buttonsSide()
   }
   column->addStretch(1);
   auto * scroll = new QScrollArea();
+  buttons_scroll_ = scroll;
   scroll->setWidgetResizable(true);
   // narrow window (small screen): horizontal scroll bar instead of cutting the Start / Stop buttons
   scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -217,7 +228,9 @@ QWidget * Panel::telemetrySide()
     tile_layout->addWidget(value);
     grid->addWidget(tile, static_cast<int>(i / 3), static_cast<int>(i % 3));
     tiles[names[i].first] = value;
+    tile_frames_.push_back(tile);
   }
+  tile_grid_ = grid;
   layout->addLayout(grid);
   plots_ = new Plots(config_.window_s);
   layout->addWidget(plots_, 1);
@@ -696,6 +709,58 @@ void Panel::showError(const QString & what, const QString & text)
     return;
   }
   QMessageBox::warning(this, "Error", what + ": " + text);
+}
+
+// ---- small screen
+void Panel::setCompact(bool compact)
+{
+  if (compact == compact_) {
+    return;
+  }
+  compact_ = compact;
+  for (auto * row : rows) {
+    row->setCompact(compact);
+  }
+  // left column: narrower horizontally only (vertical spacing as on a large screen)
+  buttons_content_->setStyleSheet(compact ? "QPushButton { padding-left: 8px; padding-right: 8px; }"
+                                            "QLineEdit { padding-left: 4px; padding-right: 4px; }"
+                                            "QGroupBox { padding-left: 2px; padding-right: 2px; }"
+                                          : "");
+  // tiles: 4 per row instead of 3, smaller text
+  int columns = compact ? 4 : 3;
+  for (size_t i = 0; i < tile_frames_.size(); ++i) {
+    QFrame * tile = tile_frames_[i];
+    tile_grid_->removeWidget(tile);
+    tile_grid_->addWidget(tile, static_cast<int>(i) / columns, static_cast<int>(i) % columns);
+    tile->layout()->setContentsMargins(compact ? QMargins(6, 1, 6, 1) : QMargins(8, 4, 8, 4));
+    tile->layout()->setSpacing(compact ? 0 : 6);
+    tile->setStyleSheet(QString("QFrame { background: %1; border-radius: 6px; }QLabel { background: %1; }%2")
+                          .arg(BG, compact ? "QLabel#tile_title { font-size: 8pt; } QLabel#tile_value { font-size: 10pt; }"
+                                           : ""));
+  }
+  for (int c = 0; c < 4; ++c) {
+    tile_grid_->setColumnStretch(c, c < columns ? 1 : 0);
+  }
+  tile_grid_->setVerticalSpacing(compact ? 3 : 6);
+}
+
+void Panel::followScreen()
+{
+  QScreen * screen = windowHandle() != nullptr ? windowHandle()->screen() : nullptr;
+  if (screen != nullptr) {
+    setCompact(screen->availableGeometry().height() < COMPACT_SCREEN_HEIGHT);
+  }
+}
+
+void Panel::showEvent(QShowEvent * event)
+{
+  QMainWindow::showEvent(event);
+  static bool connected = false;  // one window per process
+  if (!connected && windowHandle() != nullptr) {
+    connected = true;
+    connect(windowHandle(), &QWindow::screenChanged, this, [this](QScreen *) { followScreen(); });
+  }
+  followScreen();
 }
 
 void Panel::closeEvent(QCloseEvent * event)

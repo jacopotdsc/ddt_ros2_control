@@ -56,8 +56,12 @@ ButtonRow::ButtonRow(const ButtonSpec & b, QWidget * parent)
   command->setObjectName("mono");
   command->setToolTip(command_text);
   command->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  // long commands / output lines are cut at the column width (full command in the tooltip)
-  command->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  // long commands wrap (at spaces) within ~75% of the row width, so they never run under Start / Stop
+  // (full command in the tooltip)
+  command->setWordWrap(true);
+  QSizePolicy command_policy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  command_policy.setHeightForWidth(true);
+  command->setSizePolicy(command_policy);
   console = new QLabel("");
   console->setObjectName("console");
   int line = QFontMetrics(QFont(MONO_FAMILY, MONO_PT)).lineSpacing();
@@ -101,10 +105,21 @@ ButtonRow::ButtonRow(const ButtonSpec & b, QWidget * parent)
   layout->setContentsMargins(4, 4, 4, 6);
   layout->setSpacing(3);
   layout->addLayout(top);
-  layout->addWidget(command);
+  auto * command_row = new QHBoxLayout();
+  command_row->addWidget(command, 3);
+  command_row->addStretch(1);
+  layout->addLayout(command_row);
   layout->addWidget(console);
   if (embed != nullptr) {
     layout->addWidget(embed);
+  }
+}
+
+void ButtonRow::setCompact(bool compact)
+{
+  // only widths: the vertical spacing stays as on a large screen
+  for (auto & [spec, box] : inputs) {
+    box->setFixedWidth(spec.type == "flags" ? (compact ? 30 : 60) : (compact ? 85 : 170));
   }
 }
 

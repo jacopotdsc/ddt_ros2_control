@@ -7,6 +7,10 @@
 #include <vector>
 
 #include <QCloseEvent>
+#include <QFrame>
+#include <QGridLayout>
+#include <QScrollArea>
+#include <QShowEvent>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -48,9 +52,17 @@ public:
   std::function<void(const QString &, const QString &)> error_hook;
   std::function<bool(const QString &)> confirm_hook;
   void refreshForTest() { refresh(); }
+  // small screen (available height < COMPACT_SCREEN_HEIGHT): left column with narrower text boxes
+  // (same heights; vertical scroll), smaller telemetry tiles (4 per row) so the plots keep their size. Follows the screen
+  // the window is on.
+  void setCompact(bool compact);
+  bool compact() const { return compact_; }
+  QWidget * buttonsContent() const { return buttons_content_; }
+  QScrollArea * buttonsScroll() const { return buttons_scroll_; }
 
 protected:
   void closeEvent(QCloseEvent * event) override;
+  void showEvent(QShowEvent * event) override;
 
 private:
   QLayout * topBar();
@@ -92,5 +104,11 @@ private:
   QProcess * link_ping_ = nullptr;
   std::optional<double> link_ms_;  // last ping time to the connected host (none = no reply)
   QString link_host_;              // host being pinged (empty = not connected)
+  bool compact_ = false;
+  QWidget * buttons_content_ = nullptr;
+  QScrollArea * buttons_scroll_ = nullptr;
+  QGridLayout * tile_grid_ = nullptr;
+  std::vector<QFrame *> tile_frames_;
+  void followScreen();
 };
 }  // namespace panel

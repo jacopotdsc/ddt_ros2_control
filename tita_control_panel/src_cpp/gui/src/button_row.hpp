@@ -21,6 +21,8 @@ class ButtonRow : public QWidget
 public:
   ButtonRow(const ButtonSpec & button, QWidget * parent = nullptr);
   void refresh(bool target_robot, bool can_start);
+  // small screen: narrower text boxes (no horizontal scroll); heights unchanged
+  void setCompact(bool compact);
 
   ButtonSpec button;
   std::unique_ptr<Task> task;

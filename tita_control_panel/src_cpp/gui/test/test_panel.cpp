@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QProcess>
+#include <QScrollBar>
 #include <QStyleFactory>
 #include <QTemporaryDir>
 #include <QTextStream>
@@ -102,12 +103,29 @@ int main(int argc, char ** argv)
     for (auto * r : p.rows) {
       names << r->button.name;
     }
-    check(names.value(0).startsWith("Setup") && names.contains("Copy src to robot") && names.contains("colcon build") &&
+    check(names.value(0).startsWith("Setup") && names.contains("Copy src to robot") && names.contains("colcon build (robot)") && names.contains("colcon build (PC)") &&
             names.contains("MPX launch") && names.contains("Copy bag robot → PC") && names.contains("Ping robot"),
           "panel.yaml buttons: " + names.join(", "));
     QSize minimum = p.minimumSizeHint();
     check(minimum.width() <= 1300 && minimum.height() <= 650,
           QString("window fits a 1360x768 screen: minimum %1x%2").arg(minimum.width()).arg(minimum.height()));
+    // 1360x768 screen (window ~700 px high inside): compact = narrower left column, same heights, vertical scroll
+    p.resize(1360, 700);
+    p.show();
+    p.setCompact(false);
+    wait(200);
+    int normal_h = p.buttonsContent()->sizeHint().height();
+    p.setCompact(true);
+    wait(200);
+    int compact_h = p.buttonsContent()->sizeHint().height(), view_h = p.buttonsScroll()->viewport()->height();
+    check(!p.buttonsScroll()->horizontalScrollBar()->isVisible(),
+          QString("compact (1360x768): no horizontal scroll bar (buttons %1 px wide, column %2 px)")
+            .arg(p.buttonsContent()->minimumSizeHint().width()).arg(p.buttonsScroll()->viewport()->width()));
+    check(compact_h >= normal_h && !row(p, "hw.launch")->command->isHidden(),
+          QString("compact (1360x768): spacing not reduced, buttons %1 px (normal %2, column %3 px), command lines kept")
+            .arg(compact_h).arg(normal_h).arg(view_h));
+    p.setCompact(false);
+    p.hide();
     check(p.user_edit->text() == "robot" && p.host_edit->text() == "192.168.42.1" && p.password_edit->text().isEmpty(),
           "user/host from panel.yaml, password never from the file");
     ButtonRow * copy = row(p, "Copy src to robot");
@@ -131,14 +149,14 @@ int main(int argc, char ** argv)
     check(sourced && !row(p, "Radio (teleop_command)")->button.command.contains("LOCALHOST") &&
             !row(p, "Gazebo")->button.command.contains("LOCALHOST"),
           "robot commands start with source ~/ddt_ros2_ws/install/setup.bash");
-    ButtonRow * build = row(p, "colcon build");
-    QString build_cmd = p.commandText(build->button, {{"packages", "mpx rl_controller"}});
+    ButtonRow * build = row(p, "colcon build (robot)");
+    QString build_cmd = p.commandText(build->button, {{"ws", "ddt_ros2_ws"}, {"packages", "mpx rl_controller"}});
     QProcess sh;
-    sh.start("bash", {"-c", "colcon(){ echo \"colcon $*\"; }; " + build_cmd});
+    sh.start("bash", {"-c", "source(){ :; }; colcon(){ echo \"colcon $*\"; }; " + build_cmd});
     sh.waitForFinished();
     check(QString::fromUtf8(sh.readAllStandardOutput()).trimmed() == "colcon build --packages-select mpx rl_controller",
           "colcon build with packages");
-    sh.start("bash", {"-c", "colcon(){ echo \"colcon $*\"; }; " + p.commandText(build->button, {{"packages", ""}})});
+    sh.start("bash", {"-c", "source(){ :; }; colcon(){ echo \"colcon $*\"; }; " + p.commandText(build->button, {{"ws", "ddt_ros2_ws"}, {"packages", ""}})});
     sh.waitForFinished();
     check(QString::fromUtf8(sh.readAllStandardOutput()).trimmed() == "colcon build", "colcon build, empty box = all");
     // text boxes
@@ -189,6 +207,11 @@ int main(int argc, char ** argv)
       p.show();
       wait(500);
       p.grab().save(QString(grab_path).replace(".png", "_config.png"));
+      p.resize(1360, 730);  // 1360x768 screen
+      p.setCompact(true);
+      wait(500);
+      p.grab().save(QString(grab_path).replace(".png", "_compact.png"));
+      p.setCompact(false);
     }
     check(!row(p, "MPX launch")->start->isEnabled() && row(p, "Gazebo")->start->isEnabled() &&
             !copy->start->isEnabled() && row(p, "Bag")->chip->text() == "PC",

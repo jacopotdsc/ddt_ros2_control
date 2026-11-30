@@ -19,14 +19,14 @@ if(Qt5_FOUND AND yaml-cpp_FOUND)
   get_filename_component(PANEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." REALPATH)
   add_executable(tita_panel
     src/main.cpp src/common.cpp src/config.cpp src/ssh_connection.cpp src/task.cpp
-    src/plots.cpp src/button_row.cpp src/panel.cpp)
+    src/plots.cpp src/button_row.cpp src/hotspot.cpp src/panel.cpp)
   target_compile_definitions(tita_panel PRIVATE TITA_PANEL_DIR="${PANEL_DIR}")
   target_link_libraries(tita_panel Qt5::Widgets yaml-cpp)
   install(TARGETS tita_panel DESTINATION lib/${PROJECT_NAME})
   if(BUILD_TESTING)
     # checks of the panel (not installed): build/tita_panel_gui/tita_panel_test
     add_executable(tita_panel_test test/test_panel.cpp
-      src/common.cpp src/config.cpp src/ssh_connection.cpp src/task.cpp src/plots.cpp src/button_row.cpp src/panel.cpp)
+      src/common.cpp src/config.cpp src/ssh_connection.cpp src/task.cpp src/plots.cpp src/button_row.cpp src/hotspot.cpp src/panel.cpp)
     target_include_directories(tita_panel_test PRIVATE src)
     target_compile_definitions(tita_panel_test PRIVATE TITA_PANEL_DIR="${PANEL_DIR}")
     target_link_libraries(tita_panel_test Qt5::Widgets yaml-cpp)

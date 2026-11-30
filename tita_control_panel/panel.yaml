@@ -92,14 +92,29 @@ buttons:
       - {key: flags, default: "-r", hint: "scp options", type: flags}
     command: "scp {flags} {src} {user}@{host}:{dst}/"
 
-  # colcon build in ~/ddt_ros2_ws: empty box = every package, otherwise --packages-select <the names>.
-  # No where: on the robot when connected (after Copy src), otherwise on this PC.
-  - name: "colcon build"
+  # colcon build on the robot (after Copy src) / on this PC, in the workspace of the first box (from ~):
+  # packages box empty = every package, otherwise --packages-select <the names>.
+  # setup: false = only ROS sourced (install/setup.bash of the workspace may not exist yet).
+  - name: "colcon build (robot)"
     group: "Robot setup"
+    where: ssh
     kind: process
+    setup: false
     inputs:
+      - {key: ws, default: "ddt_ros2_ws", hint: "workspace on the robot (from ~)", type: path}
       - {key: packages, default: "", label: "--packages-select", hint: "empty = all packages", type: names}
-    command: "P=\"{packages}\"; if [ -z \"$P\" ]; then colcon build; else colcon build --packages-select $P; fi"
+    command: "source /opt/ros/humble/setup.bash && cd ~ && cd {ws} && P=\"{packages}\"; if [ -z \"$P\" ]; then colcon build; else colcon build --packages-select $P; fi"
+
+  # same on this PC
+  - name: "colcon build (PC)"
+    group: "Robot setup"
+    where: local
+    kind: process
+    setup: false
+    inputs:
+      - {key: ws, default: "ddt_ros2_ws", hint: "workspace on the PC (from ~)", type: path}
+      - {key: packages, default: "", label: "--packages-select", hint: "empty = all packages", type: names}
+    command: "source /opt/ros/humble/setup.bash && cd ~ && cd {ws} && P=\"{packages}\"; if [ -z \"$P\" ]; then colcon build; else colcon build --packages-select $P; fi"
 
   # --- robot ---
   - name: "hw.launch"

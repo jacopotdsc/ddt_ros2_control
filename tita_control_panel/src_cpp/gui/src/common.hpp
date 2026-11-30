@@ -22,6 +22,7 @@ constexpr double STOP_TIMEOUT_S = 10.0;  // after Stop: forced kill / channel cl
 constexpr int REFRESH_MS = 200;          // buttons and values refresh period
 constexpr int PLOT_MS = 200;             // plots refresh period
 constexpr double TELEMETRY_STALE_S = 1.0;  // telemetry age shown in red above this
+constexpr int COMPACT_SCREEN_HEIGHT = 900;  // px, available screen height below which the panel is compact
 constexpr int EMBED_HEIGHT = 330;        // px, terminal embedded in the panel (kind: embedded)
 inline const char * EMBED_FONT_FAMILY = "Ubuntu Mono";  // must match -fa / -fs of embedded_terminal
 constexpr int EMBED_FONT_PT = 11;

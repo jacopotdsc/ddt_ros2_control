@@ -94,7 +94,7 @@ Mono 11 instead of 13) and the same window size: 103×27 characters instead of 8
 Telemetry (`telemetry` section): `window_s` = seconds shown in the plots (10), `rate_hz` = data rate (20).
 The node is `src_cpp/telemetry/` (package `tita_panel_telemetry`, read-only, one JSON line per period): it
 must be built with `colcon build --packages-select tita_panel_telemetry` on the machine that runs it (the
-robot when connected, e.g. with the *colcon build* button after *Copy src*); if it is not built, the panel
+robot when connected, e.g. with the *colcon build (robot)* button after *Copy src*); if it is not built, the panel
 says so next to the telemetry Start.
 
 Telemetry tiles: FSM state, requested state, radio (armed), MPC and WBC (Hz and invalid steps, from
@@ -114,9 +114,10 @@ copies, SSH terminal) open their own `ssh` / `scp` and ask for the password them
   running `scp {flags} {src} {user}@{host}:{dst}/` (asks the password there), three boxes (folder on the PC,
   default `ddt_ros2_ws/src`; folder on the robot, default `ddt_ros2_ws/`; scp options, default `-r`), only
   while connected, asks for confirmation; overwrites the files with the
-  same name, does not delete files that exist only on the robot; `src` is about 1.3 GB. *colcon build*, a box after
-  `--packages-select`: empty = `colcon build` of every package, otherwise only the packages written there
-  (separated by spaces); on the robot when connected, otherwise on this PC.
+  same name, does not delete files that exist only on the robot; `src` is about 1.3 GB. *colcon build (robot)* (only while
+  connected) and *colcon build (PC)*, two boxes each: workspace (from ~, default `ddt_ros2_ws`) and, after
+  `--packages-select`, the packages (empty = `colcon build` of every package, otherwise only the packages
+  written there, separated by spaces); only ROS is sourced before it (the workspace `install/` may not exist yet).
 - **Robot** (all `where: ssh`, always on the robot; every command starts with
   `source ~/ddt_ros2_ws/install/setup.bash &&`): `hw.launch`, radio (`teleop_command`, a terminal inside the
   panel), MPX launch (state estimator, `base_state_source:=filter`), Rerun.
