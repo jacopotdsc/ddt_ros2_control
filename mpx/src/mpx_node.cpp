@@ -29,9 +29,9 @@ public:
       : Node("controller", options) {
     controlled_ = !str("inputs.mode_command_topic").empty();
     enabled_ = !controlled_;
-    h_mpc_ = num("mpc_rl_handoff.h_mpc");
-    h_rl_ = num("mpc_rl_handoff.h_rl");
-    command_[3] = h_mpc_;
+    // No COM height target until a height command arrives (radio CH6 / com_height_topic):
+    // an activation without one holds the measured height (see activation_height()).
+    command_[3] = std::numeric_limits<double>::quiet_NaN();
     height_tol_ = num("mpc_rl_handoff.height_tol");
     vz_tol_ = num("mpc_rl_handoff.vz_tol");
     settle_ns_ = num("mpc_rl_handoff.settle_time") * 1e9;
@@ -46,6 +46,17 @@ public:
         str("outputs.keys_locked_topic"), latched);
     handoff_pub_ = create_publisher<String>(str("outputs.handoff_topic"), 1);
     publish_lock(true);
+    // The trajectory (warm-up solves, height ramp and profiles, unlock timer) starts only once
+    // mpx_wbc_node has compiled: otherwise the profiles run while the FSM still waits for a WBC
+    // torque, and the takeover sees a height step (first activation, 2026-11-21 / 2026-11-30).
+    wbc_ready_ = str("outputs.wbc_ready_topic").empty();
+    if (!wbc_ready_)
+      subscribe<std_msgs::msg::Bool>(str("outputs.wbc_ready_topic"), latched,
+                                     [this](const std_msgs::msg::Bool &m) {
+                                       Lock lock(mutex_);
+                                       wbc_ready_ = m.data;
+                                       cv_.notify_all();
+                                     });
     subscribe<String>(str("inputs.robot_description_topic"), latched,
                       [this](const String &m) {
                         Lock lock(mutex_);
@@ -171,6 +182,17 @@ private:
                : p.as_double();
   }
   bool fsm_blocks() const { return fsm_ == "idle" || fsm_ == "transform_down"; }
+  // The FSM runs on the MPX command (state mpc). No FSM topic = always. Before it (e.g.
+  // transform_up still standing up) the height ramp and the profiles restart at every solve from
+  // the measured state; they run, and the unlock timer starts, only from here (2026-11-30).
+  bool fsm_controls() const { return fsm_.empty() || fsm_ == "mpc"; }
+  // COM height target of every "mpc" activation: the last height command (radio CH6 through
+  // pose_command_topic, or com_height_topic), kept also while blocked. NaN if none has arrived:
+  // the worker then holds the measured COM height (first solve of the activation).
+  double activation_height() const {
+    return height_request_ ? std::clamp(*height_request_, h_min_, h_max_)
+                           : std::numeric_limits<double>::quiet_NaN();
+  }
   bool blocked() const {
     return (compiling_ && enabled_) || activating_ || !handoff_.empty();
   }
@@ -188,7 +210,9 @@ private:
       RCLCPP_WARN(get_logger(), "Ignoring non-finite COM height command");
       return;
     }
-    if (!blocked())
+    height_request_ = z;  // target of the next activation, applied at unlock if blocked now
+    // Also during the handoff: CROUCH sends the lowest CH6 height, MPX lowers there and hands off.
+    if (!(compiling_ && enabled_) && !activating_)
       command_[3] = std::clamp(z, h_min_, h_max_);  // limits of config_tita.py
   }
   void apply_mode(const std::string &mode) {
@@ -203,19 +227,19 @@ private:
     bool in_control = enabled_ && took_over_ && !fsm_blocks();
     if (mode == "transform_up" && in_control)
       return;
-    // rl_N and transform_down: MPX lowers the COM to h_rl at rest, then hands off
+    // rl_N and transform_down: MPX stops (zero velocity) at the current height target and follows
+    // the height commands (radio CROUCH -> lowest CH6), then hands off once at rest there
     // (idle and joint_pd are the immediate safety commands).
     if ((rl || mode == "transform_down") && in_control) {
       activating_ = false;
-      double h = h_rl_;
-      if (handoff_.empty() || h != command_[3]) {
+      if (handoff_.empty()) {
+        double h = std::isfinite(command_[3]) ? command_[3] : measured_z_;
         command_ = {0., 0., 0., h};
         handoff_start_.reset();
         handoff_settled_.reset();
-        RCLCPP_INFO(
-            get_logger(),
-            "%s requested: MPX moves the COM to %.3f m before handing off",
-            mode.c_str(), h);
+        RCLCPP_INFO(get_logger(),
+                    "%s requested: MPX stops at COM %.3f m before handing off",
+                    mode.c_str(), h);
       }
       handoff_ = mode;
       return;
@@ -223,7 +247,7 @@ private:
     bool cancelled = enable && !handoff_.empty();
     handoff_.clear();
     if (cancelled) {
-      command_ = {0., 0., 0., h_mpc_};
+      command_ = {0., 0., 0., activation_height()};
       activating_ = true;
       standup_ = false;
       activation_start_.reset();
@@ -232,11 +256,11 @@ private:
       took_over_ = false;
       activating_ = enable;
       // Taking over from transform_up: weight phase "W_standup" (W_mpc and W_wbc)
-      // until the COM holds at h_mpc.
+      // until the COM holds at the activation height.
       standup_ = enable && fsm_ == "transform_up";
       activation_start_.reset();
       if (enable)
-        command_ = {0., 0., 0., h_mpc_};
+        command_ = {0., 0., 0., activation_height()};
       ++generation_;
       if (!enable)
         publish_standby();
@@ -248,6 +272,7 @@ private:
   void check_transitions(int64_t generation, int64_t stamp, double z, double vz,
                          double target, double ref) {
     Lock lock(mutex_);
+    measured_z_ = z;  // handoff target when no height command has ever arrived
     if (generation != generation_)
       return;
     if (!handoff_.empty()) {
@@ -276,7 +301,7 @@ private:
         RCLCPP_INFO(get_logger(), "MPC computation standby");
       }
     }
-    if (activating_ && took_over_ && generation == generation_) {
+    if (activating_ && took_over_ && fsm_controls() && generation == generation_) {
       if (!activation_start_)
         activation_start_ = stamp;
       bool settled = ref == target && std::abs(z - target) < height_tol_ &&
@@ -284,9 +309,12 @@ private:
       bool timeout = stamp - *activation_start_ >= timeout_ns_;
       if (settled || timeout) {
         activating_ = false;
+        // A height command received while locked (radio CH6 moved) applies now.
+        if (height_request_)
+          command_[3] = activation_height();
         publish_lock();
         RCLCPP_INFO(get_logger(),
-                    "COM at h_mpc=%.3f m: MPC commands unlocked%s%s", target,
+                    "COM at %.3f m: MPC commands unlocked%s%s", target,
                     settled ? "" : " anyway (timeout)",
                     standup_ ? ", stand-up weights off" : "");
         standup_ = false;
@@ -375,7 +403,7 @@ private:
         ~DropSolver() { solver = py::object(); }
       } drop_solver{solver_};
       solver_ = py::module_::import("mpx_cpp_solver")
-                    .attr("Solver")(description, controlled_, h_mpc_,
+                    .attr("Solver")(description, controlled_, py::none(),  // nominal height: config
                                     py::cpp_function([this](const std::string &s) {
                                       RCLCPP_INFO(get_logger(), "%s", s.c_str());
                                     }));  // MPC frequency: config_tita.py (period_ns)
@@ -388,7 +416,7 @@ private:
       standup_phase_ = solver_.attr("phase_index")("W_standup").cast<int>();
       {
         // COM height limits of the MPC (config_tita.py h_min, h_max): every height command
-        // (topic, pose, h_mpc, h_rl) is clamped to them.
+        // (com_height_topic, pose_command_topic) is clamped to them.
         auto cfg = solver_.attr("config");
         double h_min = cfg.attr("h_min").cast<double>(), h_max = cfg.attr("h_max").cast<double>();
         if (!(h_min <= h_max))
@@ -396,16 +424,8 @@ private:
         Lock lock(mutex_);
         h_min_ = h_min;
         h_max_ = h_max;
-        for (auto [name, h] : {std::pair<const char *, double *>{"h_mpc", &h_mpc_},
-                               std::pair<const char *, double *>{"h_rl", &h_rl_}}) {
-          if (*h < h_min || *h > h_max) {
-            RCLCPP_WARN(get_logger(), "mpc_rl_handoff.%s=%.3f m outside config_tita.py "
-                        "[h_min, h_max] = [%.3f, %.3f] m: using %.3f m", name, *h, h_min, h_max,
-                        std::clamp(*h, h_min, h_max));
-            *h = std::clamp(*h, h_min, h_max);
-          }
-        }
-        command_[3] = std::clamp(command_[3], h_min, h_max);
+        if (std::isfinite(command_[3]))
+          command_[3] = std::clamp(command_[3], h_min, h_max);
         RCLCPP_INFO(get_logger(), "COM height limits from config_tita.py: [%.3f, %.3f] m",
                     h_min, h_max);
       }
@@ -452,17 +472,25 @@ private:
         int64_t stamp;
         std::array<double, 4> command;
         int phase;  // weight phase index (config_tita.weight_phases)
+        bool hold;  // FSM not on MPX yet: ramp and profiles restart from the measured state
         {
           // Release the GIL while idle and during C++ message/state handling.
           py::gil_scoped_release release;
           std::unique_lock<std::mutex> lock(mutex_);
           while (!stop_) {
             auto now = Clock::now();
-            if (enabled_ && feedback_->fresh(now) &&
+            // The MPC compiles at once on key 4; the trajectory waits for the WBC.
+            bool wbc_wait = enabled_ && !pending_compile_ && !wbc_ready_;
+            if (wbc_wait && seconds(now - last_wait) >= 2.) {
+              RCLCPP_WARN(get_logger(), "MPX waiting for the WBC compilation "
+                                        "(mpx_wbc_node) before the trajectory");
+              last_wait = now;
+            }
+            if (enabled_ && !wbc_wait && feedback_->fresh(now) &&
                 (generation != generation_ || next_due == 0 ||
                  feedback_->joint_stamp >= next_due))
               break;
-            if (enabled_ && !feedback_->fresh(now) &&
+            if (enabled_ && !wbc_wait && !feedback_->fresh(now) &&
                 seconds(now - last_wait) >= 2.) {
               RCLCPP_WARN(get_logger(),
                           "MPX waiting for fresh base/joint feedback");
@@ -478,6 +506,7 @@ private:
           stamp = feedback_->joint_stamp;
           command = command_;
           phase = activating_ && standup_ ? standup_phase_ : 0;
+          hold = !fsm_controls();
           if (generation != generation_) {
             generation = generation_;
             next_due = 0;
@@ -528,13 +557,20 @@ private:
           }
           layout_.fill(base, joints, qpos, qvel);
           diagnostic = values(solver_.attr("prepare")(
-              mpx::readonly_buffer(qpos), mpx::readonly_buffer(qvel), first));
+              mpx::readonly_buffer(qpos), mpx::readonly_buffer(qvel), first || hold));
           if (diagnostic.size() != 17)
             throw std::runtime_error("Invalid diagnostic size");
           if (first) {
             ref = diagnostic[2];
             warmup = controlled_ ? 10 : 0;
             first = false;
+            if (!std::isfinite(command[3])) {
+              // No height command ever received: hold the measured COM height.
+              Lock lock(mutex_);
+              if (!std::isfinite(command_[3]))
+                command_[3] = std::clamp(ref, h_min_, h_max_);
+              command[3] = command_[3];
+            }
             RCLCPP_INFO(get_logger(),
                         "First feedback received; starting simulation-time "
                         "control (%d warm-up MPC solves before the trajectory).",
@@ -543,7 +579,10 @@ private:
           auto dt = previous_stamp == 0 ? period / 1e9
                                         : (stamp - previous_stamp) / 1e9;
           previous_stamp = stamp;
-          ref += std::clamp(command[3] - ref, -.1 * dt, .1 * dt);
+          if (hold)
+            ref = diagnostic[2];  // FSM not on MPX yet: the ramp holds the measured COM height
+          else
+            ref += std::clamp(command[3] - ref, -.1 * dt, .1 * dt);
           auto ramped = command;
           ramped[3] = ref;
           auto trajectory = values(solver_.attr("plan")(ramped, phase));
@@ -614,13 +653,16 @@ private:
   bool standup_ = false;  // taking over from transform_up: weight phase "W_standup"
   int standup_phase_ = 0;  // its index in config_tita.weight_phases (worker thread)
   bool pending_compile_ = false, estimates_ = false;
-  double h_mpc_ = 0., h_rl_ = 0., height_tol_ = 0., vz_tol_ = 0.;
+  bool wbc_ready_ = false;  // mpx_wbc_node compiled (mutex_)
+  double height_tol_ = 0., vz_tol_ = 0.;
+  double measured_z_ = std::numeric_limits<double>::quiet_NaN();  // last COM z (mutex_)
   // COM height limits (config_tita.py h_min, h_max), set once the solver is loaded (mutex_).
   double h_min_ = -std::numeric_limits<double>::infinity(),
          h_max_ = std::numeric_limits<double>::infinity();
   int64_t settle_ns_ = 0, timeout_ns_ = 0, generation_ = 0;
   std::optional<int64_t> handoff_start_, handoff_settled_, activation_start_;
   std::optional<double> last_pose_z_;
+  std::optional<double> height_request_;  // last height command (mutex_), not clamped
   std::optional<bool> last_lock_;
   std::array<double, 4> command_{};
   std::vector<std::string> rl_modes_;

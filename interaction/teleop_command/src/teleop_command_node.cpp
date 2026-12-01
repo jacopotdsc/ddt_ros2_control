@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "teleop_command/teleop_command_node.hpp"
+
+#include <algorithm>
 namespace teleop_command
 {
 TeleopCmdNode::TeleopCmdNode(const rclcpp::NodeOptions & options) : Node("teleop_command", options)
@@ -57,9 +59,13 @@ void TeleopCmdNode::init()
   realtime_joy_publisher_->msg_.buttons.resize(params_.joystick_buttons_size, 0);
   joy_msg_ = std::make_shared<sensor_msgs::msg::Joy>();
   *joy_msg_ = realtime_joy_publisher_->msg_;
-  timer_ = rclcpp::create_timer(
-    this, this->get_clock(), std::chrono::milliseconds(1000 / params_.update_rate),
-    std::bind(&TeleopCmdNode::fsm_goal_cb, this));
+  // fsm_goal_cb runs at every radio packet (crsf_dataread_cb), not on a timer.
+  fsm_state_subscription_ = this->create_subscription<std_msgs::msg::String>(
+    ros_topic::fsm_state, rclcpp::QoS(1).reliable().transient_local(),
+    [this](const std_msgs::msg::String::SharedPtr msg) {
+      std::lock_guard<std::mutex> lock(fsm_state_mutex_);
+      fsm_state_ = msg->data;
+    });
 
   // others
   this->crsf_transfer_data_.quadruped_mode = 0;
@@ -75,15 +81,14 @@ void TeleopCmdNode::cmd_vel_cb()
     auto & msg = realtime_cmd_vel_publisher_->msg_;
     int index = static_cast<int>(std::clamp(1 - joy_msg_->axes[7], 0.0f, 2.0f));
     auto speed_ratio = params_.speed_ratio[index];
-    msg.linear.x = -joy_msg_->axes[2] * params_.max_twist_linear * speed_ratio;
-    msg.angular.z = joy_msg_->axes[3] * params_.max_twist_angular * speed_ratio;
-    if (joy_msg_->axes[5] == 0) {
-      msg.linear.y = joy_msg_->axes[0] * 1.0 * speed_ratio;
-      msg.linear.z = -joy_msg_->axes[1] * 1.0 * speed_ratio;
-    } else {
-      msg.linear.y = 0.0;
-      msg.linear.z = 0.0;
-    }
+    // stick clipped to [-1, 1]: the command never exceeds max_twist_linear / max_twist_angular
+    // (the radio channels can go slightly past the calibrated ends)
+    msg.linear.x = -std::clamp(joy_msg_->axes[2], -1.0f, 1.0f) * params_.max_twist_linear * speed_ratio;
+    msg.angular.z = std::clamp(joy_msg_->axes[3], -1.0f, 1.0f) * params_.max_twist_angular * speed_ratio;
+    // Right stick (ROLL, PITCH) is the safety (fsm_goal_cb) and ADJUST_HEIGHT selects the height:
+    // no vy / vz from the radio.
+    msg.linear.y = 0.0;
+    msg.linear.z = 0.0;
 
     realtime_cmd_vel_publisher_->unlockAndPublish();
   }
@@ -110,11 +115,12 @@ void TeleopCmdNode::posestamped_cb()
     //       params_.position_ratio;  //-joy_msg_->axes[1] * params_.position_ratio;
     // z_ = clamp<double>(z_, params_.position_z_limits[0], params_.position_z_limits[1]);
     // } else
-    double roll{0}, pitch{0}, yaw{0}, x{0}, y{0}, z{0.1};
-    if (joy_msg_->axes[5] == -1) {
-      roll = -joy_msg_->axes[0] * params_.max_roll;
-      pitch = -joy_msg_->axes[1] * params_.max_pitch;
-    }
+    // Height from ADJUST_HEIGHT (CH6): low / medium / high = height_targets[0 / 1 / 2].
+    // CROUCH: the lowest one, so MPX lowers the robot before handing off to transform_down.
+    int height_index = static_cast<int>(std::clamp(1 - joy_msg_->axes[ADJUST_HEIGHT], 0.0f, 2.0f));
+    if (joy_msg_->axes[STAND_AND_CROUCH] == CROUCH) height_index = 0;
+    // No roll / pitch from the right stick: it is the safety (fsm_goal_cb).
+    double roll{0}, pitch{0}, yaw{0}, x{0}, y{0}, z{params_.height_targets[height_index]};
     // } else {      // 右switch高位
     //   yaw_ = joy_msg_->axes[0] * params_.orientation_ratio;
     // }
@@ -138,21 +144,94 @@ void TeleopCmdNode::fsm_goal_cb()
     // RCLCPP_WARN_THROTTLE(
     //   this->get_logger(), *this->get_clock(), 5000, "fsm goal in called");
     auto & msg = realtime_fsm_goal_publisher_->msg_;
-    if (joy_msg_->axes[4] == 1) {
-      msg.data = "transform_down";
-    } else if (joy_msg_->axes[4] == -1) {
-      msg.data = "transform_up";
+    std::string key;  // switch that set msg.data, printed with the change below
+    // Safety: JUMP pulled OR right stick moved (more than half way on ROLL or PITCH).
+    const bool safety = joy_msg_->axes[JUMP] == JUMP_PULLED ||
+                        std::abs(joy_msg_->axes[ROLL]) > 0.5 ||
+                        std::abs(joy_msg_->axes[PITCH]) > 0.5;
+    if (safety) {  // always, armed or not -> idle, disarmed
+      if (armed_) RCLCPP_WARN(this->get_logger(), "FSM: safety (JUMP or right stick), disarmed");
+      msg.data = "idle";
+      key = joy_msg_->axes[JUMP] == JUMP_PULLED ? "JUMP pulled" : "right stick";
+      armed_ = false;
     }
 
-    if (joy_msg_->axes[4] == -1) {
-      if (joy_msg_->axes[5] == 0 || joy_msg_->axes[5] == -1) {
-        msg.data = "rl_flat";
-        if (joy_msg_->axes[6] == -1) {
-          msg.data = "jump";
+    // Armed only from no safety (JUMP released), both sticks centred, SPEED low, HEIGHT low and
+    // CROUCH: it never stands up at once.
+    if (!armed_ && arming_blockers(joy_msg_->axes).empty()) {
+      armed_ = true;
+      RCLCPP_WARN(this->get_logger(), "FSM: armed (JUMP released, sticks centred, SPEED low, HEIGHT low, CROUCH)");
+    }
+
+    std::string state;  // current rl_controller FSM state ("" until the first fsm_state)
+    {
+      std::lock_guard<std::mutex> lock(fsm_state_mutex_);
+      state = fsm_state_;
+    }
+    const bool folded = state.empty() || state == "idle" || state == "transform_down";
+
+    // Folded: every stick / switch must stay in the arming position (sticks centred, SPEED low,
+    // HEIGHT low), except CH5 (STAND stands up), otherwise disarmed at once (not only at STAND)
+    // and the arming hint below is printed. Standing, the sticks drive.
+    if (armed_ && folded && joy_key_msg_.data != "transform_up") {
+      auto blockers = arming_blockers(joy_msg_->axes);
+      blockers.erase(std::remove(blockers.begin(), blockers.end(), STAND_AND_CROUCH), blockers.end());
+      if (!blockers.empty()) {
+        armed_ = false;
+        RCLCPP_WARN(this->get_logger(),
+                    "FSM: stick or switch out of the arming position while folded, disarmed");
+      }
+    }
+
+    if (!armed_) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "FSM: not armed. Check JUMP released, both sticks centred, SPEED low, HEIGHT low, and CROUCH");
+      if (joy_msg_->axes[STAND_AND_CROUCH] == STAND) {  // trying to stand up while not armed
+        std::string wrong;
+        if (joy_msg_->axes[JUMP] == JUMP_PULLED) wrong += " JUMP pulled (release it);";
+        if (std::abs(joy_msg_->axes[ROLL]) > kStickCentred ||
+            std::abs(joy_msg_->axes[PITCH]) > kStickCentred) {
+          wrong += " right stick moved (centre it);";
+        }
+        if (std::abs(joy_msg_->axes[FORWARD]) > kStickCentred ||
+            std::abs(joy_msg_->axes[YAW]) > kStickCentred) {
+          wrong += " left stick moved (centre it);";
+        }
+        if (joy_msg_->axes[SPEED_REGULATION] != SPEED_LOW) wrong += " SPEED not low (put it low);";
+        if (joy_msg_->axes[ADJUST_HEIGHT] != HEIGHT_LOW) wrong += " HEIGHT not low (put it low);";
+        wrong += " STAND (put CROUCH, then STAND again)";
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                             "FSM: STAND ignored, not armed. Put the switches in the arming "
+                             "position:%s",
+                             wrong.c_str());
+      }
+    }
+    else {
+      if (joy_msg_->axes[STAND_AND_CROUCH] == CROUCH) {
+        msg.data = "transform_down";
+        key = "CROUCH";
+      } else if (joy_msg_->axes[STAND_AND_CROUCH] == STAND) {
+        // Controller chosen by SPEED: low none (stand up, no controller request), medium and high
+        // mpc (high will select residual once its network exists).
+        std::string target;
+        key = "STAND, SPEED low";
+        if (joy_msg_->axes[SPEED_REGULATION] == SPEED_MEDIUM) {
+          target = "mpc";
+          key = "STAND, SPEED medium";
+        } else if (joy_msg_->axes[SPEED_REGULATION] == SPEED_HIGH) {
+          target = "mpc";
+          key = "STAND, SPEED high";
+        }
+        if (folded) {
+          msg.data = "transform_up";  // stand up first: idle accepts only transform_up
+        } else if (target.empty()) {
+          msg.data = joy_key_msg_.data;  // SPEED low: nothing new requested
+        } else {
+          msg.data = target;
         }
       }
     }
     if (joy_key_msg_.data != msg.data) {
+      RCLCPP_WARN(this->get_logger(), "FSM: %s -> %s (%s)", joy_key_msg_.data.c_str(), msg.data.c_str(), key.c_str());
       joy_key_msg_.data = msg.data;
       realtime_fsm_goal_publisher_->unlockAndPublish();  // only publish when data changed
     } else {
@@ -208,6 +287,7 @@ void TeleopCmdNode::crsf_dataread_cb(const uint16_t channels[])
       msg.buttons[0] = static_cast<int>(channels[8] - 988) / 4;  // debug, not use
       *joy_msg_ = msg;
       realtime_joy_publisher_->unlockAndPublish();
+      fsm_goal_cb();
       cmd_vel_cb();
       posestamped_cb();
     }

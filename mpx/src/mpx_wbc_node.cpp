@@ -4,6 +4,7 @@
 // latest mpx/trajectory, runs the WBC on the measured state and publishes mpx/joint_command:
 // effort = tau_ff, position = q_des, velocity = qd_des, for the separate LLC node.
 #include "mpx/node_common.hpp"
+#include <std_msgs/msg/bool.hpp>
 #include "mpx/python_buffers.hpp"
 #include <atomic>
 #include <iostream>
@@ -26,6 +27,20 @@ public:
       throw std::invalid_argument("timing.trajectory_timeout must be positive");
     joint_command_pub_ = create_publisher<Joints>(
         str("outputs.joint_command_topic"), rclcpp::QoS(1).best_effort());
+    // Latched: the MPC node starts its trajectory only once the WBC has compiled.
+    ready_pub_ = create_publisher<std_msgs::msg::Bool>(
+        str("outputs.wbc_ready_topic"), rclcpp::QoS(1).transient_local());
+    publish_ready(false);
+    // FSM state (rl_controller): until the FSM runs on MPX (state mpc) the WBC computes the
+    // torques the FSM needs to take over, but its integral memory restarts at every step: the
+    // integrals (Ki_wheel, ...) start only once the stand-up is over (2026-11-30).
+    if (!str("inputs.fsm_state_topic").empty())
+      subs_.push_back(create_subscription<String>(
+          str("inputs.fsm_state_topic"), rclcpp::QoS(1).transient_local(),
+          [this](String::ConstSharedPtr m) {
+            Lock lock(mutex_);
+            fsm_ = m->data;
+          }));
     subs_.push_back(create_subscription<String>(
         str("inputs.robot_description_topic"), rclcpp::QoS(1).transient_local(),
         [this](String::ConstSharedPtr m) {
@@ -57,6 +72,11 @@ public:
   bool failed() const { return failed_.load(); }
 
 private:
+  void publish_ready(bool value) {
+    std_msgs::msg::Bool msg;
+    msg.data = value;
+    ready_pub_->publish(msg);
+  }
   struct Trajectory {
     bool active = false;
     int64_t generation = -1, stamp = 0;
@@ -122,7 +142,7 @@ private:
       } drop_solver{solver_};
       solver_ = py::module_::import("mpx_cpp_solver")
                     .attr("Solver")(description, true,
-                                    num("mpc_rl_handoff.h_mpc"),
+                                    py::none(),  // nominal height: config_tita.py
                                     py::cpp_function([this](const std::string &s) {
                                       RCLCPP_INFO(get_logger(), "%s", s.c_str());
                                     }));  // frequencies: config_tita.py
@@ -150,6 +170,7 @@ private:
         nu_ = solver_.attr("nu").cast<size_t>();
         ready_ = true;
       }
+      publish_ready(true);
       RCLCPP_INFO(get_logger(), "MPX WBC ready on CPU (compiled in %.1f s): %.1f Hz.",
                   seconds(Clock::now() - compile_start), wbc_frequency_);
 
@@ -198,6 +219,9 @@ private:
           std::copy_n(trajectory_.U.begin(), nu_, u.begin());
           height = trajectory_.height;
           phase = trajectory_.phase;
+          // FSM not on MPX yet (e.g. transform_up): integrals restart at every step.
+          if (!(fsm_.empty() || fsm_ == "mpc"))
+            reset = true;
           if (plan_generation != generation) {
             generation = plan_generation;
             next_due = 0;
@@ -283,8 +307,10 @@ private:
   std::atomic<bool> failed_{false};
   double wbc_frequency_ = 0., trajectory_timeout_ = 0.;
   std::string description_;
+  std::string fsm_;  // last fsm_state (mutex_); empty = no FSM topic: integrate always
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subs_;
   rclcpp::Publisher<Joints>::SharedPtr joint_command_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr ready_pub_;
 };
 
 int main(int argc, char **argv) {

@@ -27,8 +27,8 @@
 // an active state restarts the torque timers and the speed mean, so the stand-up does not
 // count. When the FSM leaves idle (e.g. key 7) the watchdog is armed again: a case still true
 // (e.g. IMU still lost) asks again once an active state is reached.
-// transform_down, like key 8: from RL the FSM folds at once, from MPC after MPX has lowered
-// the COM to h_rl, then idle.
+// transform_down, like key 8: from RL the FSM folds at once, from MPC after MPX has stopped
+// the robot at rest, then idle.
 // The rate peaks are reset at every check, so without IMU data they stay 0; roll and tilt keep
 // their last value, so roll_too_high() and tilt_too_high() need fresh data (else an old value
 // would request idle). Speed and torque have no freshness check: lost filter or joint data

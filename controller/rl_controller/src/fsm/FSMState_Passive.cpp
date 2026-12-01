@@ -23,7 +23,7 @@ void FSMState_Passive::run()
   //   std::make_shared<DesiredStateCommand::RemoteControlData>());
   _data->low_cmd->zero();
   for (int i = 0; i < _data->low_cmd->kd.size(); i++) {
-    _data->low_cmd->kd(i) = 5;
+    _data->low_cmd->kd(i) = 0;
   }
   for (auto i : _data->params->wheel_indices) {
     _data->low_cmd->kd(i) = 0;
